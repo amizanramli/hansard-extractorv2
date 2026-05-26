@@ -3,10 +3,11 @@ import fitz          # PyMuPDF
 import pandas as pd
 import io
 import re
+from typing import Optional
 
-# ---------------------------
+# ============================================================
 # Page Configuration
-# ---------------------------
+# ============================================================
 st.set_page_config(
     page_title="Hansard Curator",
     page_icon="📜",
@@ -14,24 +15,75 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ---------------------------
-# Custom Styling
-# ---------------------------
+# ============================================================
+# Light Theme + Contrast Accents
+# ============================================================
 st.markdown(
     """
 <style>
-.stApp { background-color: #0f172a; }
-h1 { color: #f8fafc; text-align: center; margin-bottom: 0.5rem; }
-h1 span { background: linear-gradient(135deg, #60a5fa, #c026d3);
+:root {
+  --bg:        #f8fafc;
+  --surface:   #ffffff;
+  --surface-2: #f1f5f9;
+  --border:    #e2e8f0;
+  --text:      #0f172a;
+  --text-mute: #64748b;
+  --accent:    #4f46e5;   /* indigo */
+  --accent-2:  #ec4899;   /* pink */
+  --accent-3:  #0ea5e9;   /* sky */
+  --good:      #059669;
+}
+
+.stApp           { background-color: var(--bg); color: var(--text); }
+.main            { background-color: var(--bg); }
+section[data-testid="stSidebar"] { background-color: var(--surface) !important;
+                                   border-right: 1px solid var(--border); }
+
+h1, h2, h3, h4, h5, h6, p, span, label, div { color: var(--text); }
+.stMarkdown p, .stCaption, [data-testid="stCaptionContainer"] { color: var(--text-mute); }
+
+h1 { text-align: center; margin-bottom: 0.25rem; font-weight: 700; }
+h1 span { background: linear-gradient(135deg, var(--accent), var(--accent-2));
           -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-.stAlert { background-color: rgba(30,41,59,0.6) !important;
-           border: 1px solid rgba(255,255,255,0.1) !important;
-           backdrop-filter: blur(12px) !important; color: #f8fafc !important; }
-.stButton>button { background: linear-gradient(135deg,#6366f1,#c026d3);
-                   color: white; border: none; border-radius: 8px;
-                   transition: transform .2s ease-in-out; }
-.stButton>button:hover { transform: translateY(-2px);
-                         box-shadow: 0 10px 15px -3px rgba(99,102,241,.5); }
+
+.stAlert { background-color: var(--surface) !important;
+           border: 1px solid var(--border) !important;
+           color: var(--text) !important;
+           border-left: 4px solid var(--accent) !important; }
+
+.stButton>button {
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    color: #ffffff;
+    border: none;
+    border-radius: 10px;
+    font-weight: 600;
+    padding: 0.55rem 1.2rem;
+    transition: transform .15s ease, box-shadow .15s ease;
+}
+.stButton>button:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 8px 18px -6px rgba(79, 70, 229, .55);
+}
+.stDownloadButton>button {
+    background: var(--surface);
+    color: var(--accent);
+    border: 1.5px solid var(--accent);
+    border-radius: 10px;
+    font-weight: 600;
+}
+.stDownloadButton>button:hover {
+    background: var(--accent);
+    color: #ffffff;
+}
+
+[data-testid="stMetricValue"] { color: var(--accent) !important; font-weight: 700; }
+[data-testid="stMetricLabel"] { color: var(--text-mute) !important; }
+
+[data-testid="stFileUploader"] { border-radius: 12px; }
+[data-testid="stTextInput"] input { border-radius: 8px; border: 1.5px solid var(--border); }
+[data-testid="stTextInput"] input:focus { border-color: var(--accent); }
+
+div[data-testid="stDataFrame"] { border: 1px solid var(--border); border-radius: 10px; }
 </style>
 """,
     unsafe_allow_html=True,
@@ -41,8 +93,6 @@ h1 span { background: linear-gradient(135deg, #60a5fa, #c026d3);
 # MP LOOKUP  (loaded from uploaded Excel)
 # ============================================================
 
-# Titles stripped from BOTH the Excel names and the PDF speaker strings
-# so both sides normalise to the same bare name key
 _STRIP_TITLES = [
     'YAB ', 'YB ',
     "DATO' WIRA DR. ", "DATO' WIRA ",
@@ -60,7 +110,6 @@ _STRIP_TITLES = [
 ]
 
 def _strip_titles(name: str) -> str:
-    """Remove leading honorific/title prefixes, repeating until none remain."""
     n = name.strip()
     changed = True
     while changed:
@@ -73,15 +122,7 @@ def _strip_titles(name: str) -> str:
 
 
 def _normalise_key(name: str) -> str:
-    """
-    Produce a canonical uppercase key for matching:
-    - strip titles
-    - remove embedded honorifics after BIN (e.g. "bin Dato' Mohd" -> "bin Mohd")
-    - normalise BINTE -> BINTI
-    - collapse whitespace
-    """
     k = _strip_titles(name).upper()
-    # remove nested Dato'/Datuk/etc that appear AFTER bin/binti
     k = re.sub(r"DATO['\u2019\u2018]\s*(?:SERI\s+|SRI\s+)?", '', k)
     k = re.sub(r'\bBINTE\b', 'BINTI', k)
     k = re.sub(r'\s+', ' ', k).strip()
@@ -90,106 +131,76 @@ def _normalise_key(name: str) -> str:
 
 @st.cache_data(show_spinner=False)
 def build_mp_lookup(excel_bytes: bytes) -> dict:
-    """
-    Build three indexes from the uploaded MP roster Excel:
-      lookup        : normalised_key          -> {constituency, clean_name}
-      tokens_index  : last_token(s)           -> [(key, entry)]  for unambiguous suffix match
-      first_index   : first_token             -> [(key, entry)]  for women's names fallback
-    """
     df = pd.read_excel(io.BytesIO(excel_bytes))
-
-    # Accept any column naming; we need name + constituency
     name_col  = next(c for c in df.columns if 'NAMA' in c.upper() or 'NAME' in c.upper())
     const_col = next(c for c in df.columns if 'KAWASAN' in c.upper() or 'CONST' in c.upper()
                                                 or 'PARLIMEN' in c.upper())
 
-    lookup       = {}
-    tokens_index = {}
-    first_index  = {}
+    lookup, tokens_index, first_index = {}, {}, {}
 
     for _, row in df.iterrows():
         raw   = str(row[name_col]).strip()
         const = str(row[const_col]).strip().title()
         key   = _normalise_key(raw)
-        entry = {
-            'constituency': const,
-            'clean_name'  : _strip_titles(raw).title(),
-        }
+        entry = {'constituency': const, 'clean_name': _strip_titles(raw).title()}
         lookup[key] = entry
-
         tokens = key.split()
         if tokens:
-            # suffix indexes
             tokens_index.setdefault(tokens[-1], []).append((key, entry))
             if len(tokens) >= 2:
                 tokens_index.setdefault(' '.join(tokens[-2:]), []).append((key, entry))
-            # first-token index (women without bin/binti)
             first_index.setdefault(tokens[0], []).append((key, entry))
 
     return {'lookup': lookup, 'tokens': tokens_index, 'first': first_index}
 
 
-def lookup_mp(pdf_name: str, indexes: dict) -> tuple[dict | None, str | None]:
-    """
-    Try to find a PDF speaker name in the MP roster with four strategies:
-      1. Exact normalised key match
-      2. BINTI-stripped match (handles women whose name in PDF differs from register)
-      3. Unambiguous last-token match
-      4. Unambiguous first-token match (women's given name when unique)
-    Returns (entry_dict, method_string) or (None, None).
-    """
+def lookup_mp(pdf_name: str, indexes: dict):
     if not indexes:
         return None, None
+    lookup, tokens_index, first_index = indexes['lookup'], indexes['tokens'], indexes['first']
 
-    lookup       = indexes['lookup']
-    tokens_index = indexes['tokens']
-    first_index  = indexes['first']
-
-    # 1. Exact
     k = _normalise_key(pdf_name)
     if k in lookup:
         return lookup[k], 'exact'
 
-    # 2. BINTI-normalised (e.g. "Azalina Othman Said" vs "Azalina Binti Othman")
     k_nb = re.sub(r'\bBINTI\b\s*', '', k).strip()
     for lk, entry in lookup.items():
-        lk_nb = re.sub(r'\bBINTI\b\s*', '', lk).strip()
-        if k_nb == lk_nb and k_nb:
+        if re.sub(r'\bBINTI\b\s*', '', lk).strip() == k_nb and k_nb:
             return entry, 'binti_normalised'
 
     tokens = k.split()
-    if not tokens:
-        return None, None
-
-    # 3. Unambiguous last-token
-    candidates = tokens_index.get(tokens[-1], [])
-    if len(candidates) == 1:
-        return candidates[0][1], 'last_token'
-
-    # 4. Unambiguous first-token (women's names, e.g. "Azalina")
-    candidates = first_index.get(tokens[0], [])
-    if len(candidates) == 1:
-        return candidates[0][1], 'first_token'
-
+    if tokens:
+        cands = tokens_index.get(tokens[-1], [])
+        if len(cands) == 1:
+            return cands[0][1], 'last_token'
+        cands = first_index.get(tokens[0], [])
+        if len(cands) == 1:
+            return cands[0][1], 'first_token'
     return None, None
 
 
 # ============================================================
-# PDF PARSING  (all four v1 bugs fixed)
+# PDF PARSING
 # ============================================================
 
-_CHAR = r"[a-zA-Z\s\(\)@\-\'\u2018\u2019\.]"
+# Character class for speaker names; includes / for Indian "a/l", "a/p" patronymics
+_CHAR = r"[a-zA-Z\s\(\)@\-\'\u2018\u2019\./]"
 
-# Fix 3: include Unicode right-quote in character class
 SPEAKER_RE = re.compile(
     rf"^([A-Z]{_CHAR}+?)(?:\s*\[([^\]]*)\])?\s*:\s*(.*)",
     re.MULTILINE | re.DOTALL,
 )
-# Fix 2: fallback for missing closing bracket
 UNCLOSED_RE = re.compile(
     rf"^([A-Z]{_CHAR}+?)\s*\[([A-Z]{_CHAR}+?)\s*:\s*(.*)",
     re.MULTILINE | re.DOTALL,
 )
+# Detects a speaker line embedded INSIDE a multi-line block
+EMBEDDED_SPEAKER_RE = re.compile(
+    rf"(?:^|\n)([A-Z]{_CHAR}+?(?:\s*\[[^\]]*\])?\s*:\s)",
+    re.MULTILINE,
+)
+HEADER_RE   = re.compile(r"DR\.\s*\d+\.\s*\d+\.\s*\d+")
+PAGE_NUM_RE = re.compile(r"^\s*\d{1,3}\s*$")
 
 _NAME_SIGNALS = ('bin ', 'binti ', 'Dato', 'Datuk', 'Tan Sri', 'Tun ', 'Dr. ')
 
@@ -198,25 +209,50 @@ def _is_personal_name(text: str) -> bool:
     return any(s in text for s in _NAME_SIGNALS)
 
 
-def _parse_block(text: str) -> dict | None:
-    """
-    Parse a PDF text block into {speaker, role, constituency, speech}.
+def _is_header_only_block(text: str) -> bool:
+    """A block containing only page-number + 'DR.XX.XX.XXXX' header lines."""
+    s = text.strip()
+    if not s:
+        return True
+    if s.startswith('\u25a0'):
+        return True
+    lines = [l.strip() for l in s.split('\n') if l.strip()]
+    for line in lines:
+        if PAGE_NUM_RE.match(line):
+            continue
+        if HEADER_RE.search(line) and len(line) < 30:
+            continue
+        return False
+    return True
 
-    Fix 1: when the bracket contains a personal name, the outer text is
-           a ministerial role; swap them so Speaker = real name.
-    Fix 2: also matches blocks with a missing closing ].
-    Fix 3: regex allows Unicode curly-quotes in names.
-    """
+
+def _clean_speech_text(text: str) -> str:
+    """Strip page-header noise and tidy whitespace inside speech text."""
+    # Combined headers: "<num>\nDR.XX.XX.XXXX" or reverse
+    text = re.sub(r'\n\s*\d{1,3}\s*\n\s*DR\.\s*\d+\.\s*\d+\.\s*\d+\s*', '\n', text)
+    text = re.sub(r'\n\s*DR\.\s*\d+\.\s*\d+\.\s*\d+\s*\n\s*\d{1,3}\s*', '\n', text)
+    # Any remaining "DR.XX.XX.XXXX" anywhere
+    text = re.sub(r'DR\.\s*\d+\.\s*\d+\.\s*\d+', '', text)
+    # Standalone page numbers on their own line
+    text = re.sub(r'\n\s*\d{1,3}\s*\n', '\n', text)
+    # Whitespace cleanup
+    text = re.sub(r'[ \t]+', ' ', text)
+    text = re.sub(r'\n\s*\n+', '\n', text)
+    return text.strip()
+
+
+def _parse_block(text: str):
+    """Parse a block into {speaker, role, constituency, speech}, or None."""
     m = SPEAKER_RE.match(text)
     if m:
         outer  = m.group(1).replace('\n', ' ').strip()
         bracket = (m.group(2) or '').replace('\n', ' ').strip()
         speech  = (m.group(3) or '').strip()
-        if bracket and _is_personal_name(bracket):       # Fix 1
+        if bracket and _is_personal_name(bracket):
             return dict(speaker=bracket, role=outer, constituency='', speech=speech)
         return dict(speaker=outer, role='', constituency=bracket, speech=speech)
 
-    m2 = UNCLOSED_RE.match(text)                         # Fix 2
+    m2 = UNCLOSED_RE.match(text)
     if m2:
         outer  = m2.group(1).replace('\n', ' ').strip()
         bracket = m2.group(2).replace('\n', ' ').strip()
@@ -224,102 +260,115 @@ def _parse_block(text: str) -> dict | None:
         if _is_personal_name(bracket):
             return dict(speaker=bracket, role=outer, constituency='', speech=speech)
         return dict(speaker=outer, role='', constituency=bracket, speech=speech)
-
     return None
+
+
+def _split_block_by_speakers(text: str):
+    """
+    Split a multi-line block at points where a new speaker line begins
+    mid-block. Returns [(segment_text, parsed_dict_or_None)] with the
+    first segment always being the original block opening.
+    """
+    matches = [m for m in EMBEDDED_SPEAKER_RE.finditer(text) if m.start() > 0]
+    if not matches:
+        return [(text, None)]
+
+    segments = []
+    last = 0
+    for m in matches:
+        segments.append(text[last:m.start()])
+        new_start = m.start() + 1 if text[m.start()] == '\n' else m.start()
+        last = new_start
+    segments.append(text[last:])
+
+    result = [(segments[0], None)]
+    for seg in segments[1:]:
+        result.append((seg, _parse_block(seg)))
+    return result
 
 
 def process_hansard_pdf(
     file_bytes: bytes,
     start_page: int,
     end_page: int,
-    mp_indexes: dict | None = None,
-) -> list[dict]:
-    """
-    Extract speaker turns from a Hansard PDF.
+    mp_indexes: Optional[dict] = None,
+) -> list:
+    transcript: list = []
+    pdf_const_lookup: dict[str, str] = {}
 
-    v3 improvements over v2
-    -----------------------
-    • MP roster lookup: if mp_indexes is supplied, every speaker is
-      cross-referenced against the official Dewan Rakyat 15 MP list.
-      Constituency is filled from the roster when the PDF bracket is
-      absent.  A Roster_Match column records the match method
-      (exact / binti_normalised / last_token / first_token / backfill / —).
-    """
-    transcript: list[dict] = []
-    pdf_constituency_lookup: dict[str, str] = {}   # Fix 4: built during pass
+    cur_speaker = cur_role = cur_const = cur_match = ''
+    cur_speech: list = []
+    cur_page = 1
+
+    def _flush():
+        if cur_speaker:
+            transcript.append({
+                'Speaker'      : cur_speaker,
+                'Role'         : cur_role,
+                'Constituency' : cur_const,
+                'Roster_Match' : cur_match,
+                'Speech'       : _clean_speech_text('\n'.join(cur_speech)),
+                'Page'         : cur_page,
+            })
+
+    def _start_new(parsed, page_idx):
+        nonlocal cur_speaker, cur_role, cur_const, cur_match, cur_speech, cur_page
+        cur_speaker = parsed['speaker']
+        cur_role    = parsed['role']
+        cur_page    = page_idx + 1
+
+        pdf_const = parsed['constituency']
+        roster_entry, method = lookup_mp(cur_speaker, mp_indexes or {})
+
+        if pdf_const:
+            cur_const = pdf_const.title()
+            cur_match = method or '—'
+            pdf_const_lookup[cur_speaker] = cur_const
+        elif roster_entry:
+            cur_const = roster_entry['constituency']
+            cur_match = method
+        else:
+            cur_const = ''
+            cur_match = '—'
+
+        cur_speech = [parsed['speech']] if parsed['speech'] else []
 
     with fitz.open(stream=file_bytes, filetype='pdf') as doc:
         start_idx = max(0, start_page - 1)
         end_idx   = min(len(doc), end_page)
-
-        cur_speaker = cur_role = cur_constituency = cur_roster_match = ''
-        cur_speech: list[str] = []
-        cur_page = start_idx + 1
+        cur_page  = start_idx + 1
 
         for i in range(start_idx, end_idx):
             for block in doc[i].get_text('blocks'):
                 text = block[4].strip()
                 if not text:
                     continue
-                if re.match(r'^\d+$', text) or text.startswith(('DR.', '\u25a0')):
+                if _is_header_only_block(text):
                     continue
 
-                parsed = _parse_block(text)
-                if parsed:
-                    if cur_speaker:
-                        transcript.append({
-                            'Speaker'      : cur_speaker,
-                            'Role'         : cur_role,
-                            'Constituency' : cur_constituency,
-                            'Roster_Match' : cur_roster_match,
-                            'Speech'       : '\n'.join(cur_speech).strip(),
-                            'Page'         : cur_page,
-                        })
+                segments = _split_block_by_speakers(text)
 
-                    cur_speaker = parsed['speaker']
-                    cur_role    = parsed['role']
-                    cur_page    = i + 1
-
-                    # --- Constituency resolution ---
-                    pdf_const = parsed['constituency']
-
-                    # Try MP roster first
-                    roster_entry, method = lookup_mp(cur_speaker, mp_indexes or {})
-
-                    if pdf_const:
-                        # PDF bracket wins for the record value; roster just validates
-                        cur_constituency  = pdf_const.title()
-                        cur_roster_match  = method or '—'
-                        pdf_constituency_lookup[cur_speaker] = cur_constituency
-                    elif roster_entry:
-                        cur_constituency  = roster_entry['constituency']
-                        cur_roster_match  = method
+                for idx, (seg_text, seg_parsed) in enumerate(segments):
+                    if idx == 0:
+                        first_parsed = _parse_block(seg_text)
+                        if first_parsed:
+                            _flush()
+                            _start_new(first_parsed, i)
+                        elif cur_speaker:
+                            cur_speech.append(seg_text.replace('\n', ' '))
                     else:
-                        cur_constituency  = ''
-                        cur_roster_match  = '—'
+                        _flush()
+                        if seg_parsed:
+                            _start_new(seg_parsed, i)
 
-                    cur_speech = [parsed['speech']] if parsed['speech'] else []
+        _flush()
 
-                elif cur_speaker:
-                    cur_speech.append(text.replace('\n', ' '))
-
-        if cur_speaker:
-            transcript.append({
-                'Speaker'      : cur_speaker,
-                'Role'         : cur_role,
-                'Constituency' : cur_constituency,
-                'Roster_Match' : cur_roster_match,
-                'Speech'       : '\n'.join(cur_speech).strip(),
-                'Page'         : cur_page,
-            })
-
-    # Fix 4: back-fill blanks from within-PDF observations
+    # Back-fill constituencies from within-document observations
     for entry in transcript:
-        if not entry['Constituency']:
-            if entry['Speaker'] in pdf_constituency_lookup:
-                entry['Constituency'] = pdf_constituency_lookup[entry['Speaker']]
-                if entry['Roster_Match'] == '—':
-                    entry['Roster_Match'] = 'backfill'
+        if not entry['Constituency'] and entry['Speaker'] in pdf_const_lookup:
+            entry['Constituency'] = pdf_const_lookup[entry['Speaker']]
+            if entry['Roster_Match'] == '—':
+                entry['Roster_Match'] = 'backfill'
 
     return transcript
 
@@ -327,7 +376,6 @@ def process_hansard_pdf(
 # ============================================================
 # Normalize Speaker Names
 # ============================================================
-
 _NORMALIZE_TITLES = [
     'Yang Berhormat ', 'Yang Amat Berhormat ',
     "Dato\u2019 Seri ", "Dato\u2018 Seri ",
@@ -339,8 +387,7 @@ _NORMALIZE_TITLES = [
     'Panglima ', 'Ir. ', 'Ts. ',
 ]
 
-
-def normalize_speakers(transcript: list[dict]) -> list[dict]:
+def normalize_speakers(transcript):
     for entry in transcript:
         clean = entry['Speaker']
         for t in _NORMALIZE_TITLES:
@@ -352,7 +399,6 @@ def normalize_speakers(transcript: list[dict]) -> list[dict]:
 # ============================================================
 # Excel Export
 # ============================================================
-
 def dataframe_to_xlsx(df: pd.DataFrame) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
@@ -363,15 +409,13 @@ def dataframe_to_xlsx(df: pd.DataFrame) -> bytes:
 # ============================================================
 # UI
 # ============================================================
-
 st.markdown("<h1>Hansard <span>Extractor</span></h1>", unsafe_allow_html=True)
 st.markdown(
-    "<p style='text-align:center;color:#94a3b8;margin-bottom:2rem;'>"
-    "V3 — roster-enriched speaker detection</p>",
+    "<p style='text-align:center;color:var(--text-mute);margin-bottom:1.5rem;'>"
+    "V4 — clean speech, roster-enriched constituencies</p>",
     unsafe_allow_html=True,
 )
 
-# ── Sidebar: MP roster upload ─────────────────────────────────────────────────
 with st.sidebar:
     st.header("MP Roster (optional)")
     st.caption(
@@ -386,7 +430,6 @@ if roster_file:
         mp_indexes = build_mp_lookup(roster_file.read())
     st.sidebar.success(f"Roster loaded — {len(mp_indexes['lookup'])} MPs indexed.")
 
-# ── Main: Hansard PDF upload ──────────────────────────────────────────────────
 uploaded_files = st.file_uploader(
     "Drag & Drop up to 3 Hansard PDFs",
     type=["pdf"],
@@ -411,9 +454,9 @@ if uploaded_files:
                 )
                 page_ranges.append(rng)
 
-        if st.button("🚀 Process Documents", use_container_width=True):
-            with st.spinner("Extracting text and detecting speakers…"):
-                combined: list[dict] = []
+        if st.button("🚀 Process Documents", width="stretch"):
+            with st.spinner("Extracting text, cleaning speech, detecting speakers…"):
+                combined: list = []
                 has_error = False
 
                 for idx, file in enumerate(uploaded_files):
@@ -447,10 +490,9 @@ if uploaded_files:
                     combined = normalize_speakers(combined)
                     df = pd.DataFrame(combined)
 
-                    # ── Summary metrics ───────────────────────────────────────
                     c1, c2, c3, c4, c5 = st.columns(5)
-                    c1.metric("Segments",        len(df))
-                    c2.metric("Unique speakers", df["Speaker"].nunique())
+                    c1.metric("Segments",         len(df))
+                    c2.metric("Unique speakers",  df["Speaker"].nunique())
                     c3.metric("With constituency",
                               int((df["Constituency"] != "").sum()))
                     c4.metric("With role tag",
@@ -462,23 +504,20 @@ if uploaded_files:
                         f"Processing complete — {len(df)} speech segments extracted."
                     )
 
-                    # ── Filters ───────────────────────────────────────────────
                     with st.expander("🔎 Filter results"):
-                        speakers    = sorted(df["Speaker"].unique().tolist())
+                        speakers = sorted(df["Speaker"].unique().tolist())
                         sel_speakers = st.multiselect("Filter by speaker", speakers)
                         if sel_speakers:
                             df = df[df["Speaker"].isin(sel_speakers)]
 
-                    # ── Preview ───────────────────────────────────────────────
                     st.subheader("Data Preview")
                     display_cols = [
                         "Speaker", "Normalized_Speaker", "Role",
                         "Constituency", "Roster_Match",
                         "Speech", "Page", "Document_Name",
                     ]
-                    st.dataframe(df[display_cols], use_container_width=True, height=420)
+                    st.dataframe(df[display_cols], width="stretch", height=420)
 
-                    # ── Export ────────────────────────────────────────────────
                     st.subheader("Export Options")
                     col_e1, col_e2 = st.columns(2)
 
@@ -491,7 +530,7 @@ if uploaded_files:
                                 "application/vnd.openxmlformats-officedocument"
                                 ".spreadsheetml.sheet"
                             ),
-                            use_container_width=True,
+                            width="stretch",
                         )
                     with col_e2:
                         st.download_button(
@@ -501,5 +540,5 @@ if uploaded_files:
                             ),
                             file_name="hansard_export.json",
                             mime="application/json",
-                            use_container_width=True,
+                            width="stretch",
                         )
