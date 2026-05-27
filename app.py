@@ -95,16 +95,30 @@ div[data-testid="stDataFrame"] { border: 1px solid var(--border); border-radius:
 
 _STRIP_TITLES = [
     'YAB ', 'YB ',
+    # Senator prefixes — must come before plain DATUK SERI etc.
+    "SENATOR DATO' SERI DIRAJA DR. ", "SENATOR DATO' SERI DIRAJA ",
+    "SENATOR DATO\u2019 SERI DIRAJA DR. ", "SENATOR DATO\u2019 SERI DIRAJA ",
+    'SENATOR DATUK SERI DR. ', 'SENATOR DATUK SERI ',
+    'SENATOR DR. ', 'SENATOR ',
+    # Diraja / Utama / Amar
+    "DATO' SERI DIRAJA DR. ", "DATO' SERI DIRAJA ",
+    "DATO\u2019 SERI DIRAJA DR. ", "DATO\u2019 SERI DIRAJA ",
+    "DATO' SERI UTAMA ", "DATO\u2019 SERI UTAMA ",
+    'DATUK AMAR HAJI ', 'DATUK AMAR ',
+    'DATUK TS. ',
+    # Standard Dato/Datuk variants
     "DATO' WIRA DR. ", "DATO' WIRA ",
     "DATO' SERI DR. ", "DATO' SERI ", "DATO' SRI DR. ", "DATO' SRI ",
     "DATO' DR. ",      "DATO' ",
     'DATO\u2019 SERI DR. ', 'DATO\u2019 SERI ', 'DATO\u2019 SRI ', 'DATO\u2019 DR. ', 'DATO\u2019 ',
     'DATO\u2018 SERI DR. ', 'DATO\u2018 SERI ', 'DATO\u2018 SRI ', 'DATO\u2018 DR. ', 'DATO\u2018 ',
+    'DATO SERI DR. ', 'DATO SERI ', 'DATO SRI DR. ', 'DATO SRI ',
     'DATUK SERI DR. ', 'DATUK SERI ', 'DATUK DR. ', 'DATUK ',
     'TAN SRI ', 'TUN ',
     'DR. ', 'IR. ', 'TS. ',
     'TUAN HAJI ', 'TUAN ', 'PUAN HAJJAH ', 'PUAN ',
     'HAJI ', 'HAJJAH ',
+    'UTAMA ',
     'A/P ', 'A/L ',
     'PANGLIMA ',
 ]
@@ -179,9 +193,91 @@ def lookup_mp(pdf_name: str, indexes: dict):
     return None, None
 
 
+
 # ============================================================
-# PDF PARSING
+# MINISTER LOOKUP  (loaded from uploaded Excel)
 # ============================================================
+
+@st.cache_data(show_spinner=False)
+def build_minister_lookup(excel_bytes: bytes) -> dict:
+    """
+    Build a lookup from the cabinet minister Excel.
+    Expected columns: NAMA MENTERI, JAWATAN, KAWASAN PARLIMEN, STATUS.
+    Returns a simple dict: normalised_key -> {jawatan, constituency, is_senator, clean_name}
+    plus a tokens_index and first_index for fuzzy fallback (same strategy as MP lookup).
+    """
+    df = pd.read_excel(io.BytesIO(excel_bytes))
+
+    # Flexible column detection
+    name_col  = next(c for c in df.columns if 'NAMA' in c.upper())
+    role_col  = next(c for c in df.columns if 'JAWATAN' in c.upper() or 'PORTFOLIO' in c.upper()
+                                               or 'ROLE' in c.upper())
+    const_col = next(c for c in df.columns if 'KAWASAN' in c.upper() or 'PARLIMEN' in c.upper())
+    status_col = next((c for c in df.columns if 'STATUS' in c.upper()), None)
+
+    lookup, tokens_index, first_index = {}, {}, {}
+
+    for _, row in df.iterrows():
+        raw     = str(row[name_col]).strip()
+        jawatan = str(row[role_col]).strip()
+        kawasan = str(row[const_col]).strip()
+        status  = str(row[status_col]).strip() if status_col else ''
+
+        constituency = '' if kawasan in ('-', 'nan', '') else kawasan.title()
+        is_senator   = 'senator' in status.lower() or 'SENATOR' in raw.upper()
+
+        key   = _normalise_key(raw)
+        entry = {
+            'jawatan'      : jawatan,
+            'constituency' : constituency,
+            'is_senator'   : is_senator,
+            'clean_name'   : _strip_titles(raw).title(),
+        }
+        lookup[key] = entry
+
+        tokens = key.split()
+        if tokens:
+            tokens_index.setdefault(tokens[-1], []).append((key, entry))
+            if len(tokens) >= 2:
+                tokens_index.setdefault(' '.join(tokens[-2:]), []).append((key, entry))
+            first_index.setdefault(tokens[0], []).append((key, entry))
+
+    return {'lookup': lookup, 'tokens': tokens_index, 'first': first_index}
+
+
+def lookup_minister(pdf_name: str, indexes: dict):
+    """
+    Match a PDF speaker name against the cabinet minister roster.
+    Returns (entry_dict, method_string) or (None, None).
+    Uses the same four-strategy approach as lookup_mp.
+    """
+    if not indexes:
+        return None, None
+
+    lookup, tokens_index, first_index = indexes['lookup'], indexes['tokens'], indexes['first']
+
+    k = _normalise_key(pdf_name)
+    if k in lookup:
+        return lookup[k], 'exact'
+
+    # BINTI-normalised (women's names)
+    k_nb = re.sub(r'\bBINTI\b\s*', '', k).strip()
+    for lk, entry in lookup.items():
+        if re.sub(r'\bBINTI\b\s*', '', lk).strip() == k_nb and k_nb:
+            return entry, 'binti_normalised'
+
+    tokens = k.split()
+    if tokens:
+        cands = tokens_index.get(tokens[-1], [])
+        if len(cands) == 1:
+            return cands[0][1], 'last_token'
+        cands = first_index.get(tokens[0], [])
+        if len(cands) == 1:
+            return cands[0][1], 'first_token'
+
+    return None, None
+
+
 
 # Character class for speaker names; includes / for Indian "a/l", "a/p" patronymics
 _CHAR = r"[a-zA-Z\s\(\)@\-\'\u2018\u2019\./]"
@@ -292,11 +388,12 @@ def process_hansard_pdf(
     start_page: int,
     end_page: int,
     mp_indexes: Optional[dict] = None,
+    minister_indexes: Optional[dict] = None,
 ) -> list:
     transcript: list = []
     pdf_const_lookup: dict[str, str] = {}
 
-    cur_speaker = cur_role = cur_const = cur_match = ''
+    cur_speaker = cur_role = cur_const = cur_match = cur_portfolio = cur_is_minister = ''
     cur_speech: list = []
     cur_page = 1
 
@@ -305,6 +402,8 @@ def process_hansard_pdf(
             transcript.append({
                 'Speaker'      : cur_speaker,
                 'Role'         : cur_role,
+                'Portfolio'    : cur_portfolio,
+                'Is_Minister'  : cur_is_minister,
                 'Constituency' : cur_const,
                 'Roster_Match' : cur_match,
                 'Speech'       : _clean_speech_text('\n'.join(cur_speech)),
@@ -313,20 +412,39 @@ def process_hansard_pdf(
 
     def _start_new(parsed, page_idx):
         nonlocal cur_speaker, cur_role, cur_const, cur_match, cur_speech, cur_page
+        nonlocal cur_portfolio, cur_is_minister
         cur_speaker = parsed['speaker']
-        cur_role    = parsed['role']
         cur_page    = page_idx + 1
 
         pdf_const = parsed['constituency']
-        roster_entry, method = lookup_mp(cur_speaker, mp_indexes or {})
+
+        # ── Minister lookup (takes priority for role/portfolio) ────────────
+        min_entry, min_method = lookup_minister(cur_speaker, minister_indexes or {})
+        if min_entry:
+            # If PDF already gave us a role (bracket=personal name case), keep it;
+            # otherwise use the minister's official jawatan as the role.
+            cur_role        = parsed['role'] if parsed['role'] else min_entry['jawatan']
+            cur_portfolio   = min_entry['jawatan']
+            cur_is_minister = 'Yes'
+        else:
+            cur_role        = parsed['role']
+            cur_portfolio   = ''
+            cur_is_minister = ''
+
+        # ── Constituency resolution ────────────────────────────────────────
+        mp_entry, mp_method = lookup_mp(cur_speaker, mp_indexes or {})
 
         if pdf_const:
             cur_const = pdf_const.title()
-            cur_match = method or '—'
+            cur_match = (min_method or mp_method) or '—'
             pdf_const_lookup[cur_speaker] = cur_const
-        elif roster_entry:
-            cur_const = roster_entry['constituency']
-            cur_match = method
+        elif min_entry and min_entry['constituency']:
+            # Ministers have constituency in the minister Excel
+            cur_const = min_entry['constituency']
+            cur_match = min_method
+        elif mp_entry:
+            cur_const = mp_entry['constituency']
+            cur_match = mp_method
         else:
             cur_const = ''
             cur_match = '—'
@@ -369,6 +487,12 @@ def process_hansard_pdf(
             entry['Constituency'] = pdf_const_lookup[entry['Speaker']]
             if entry['Roster_Match'] == '—':
                 entry['Roster_Match'] = 'backfill'
+        # Back-fill minister portfolio for entries where minister was seen later
+        if not entry['Portfolio']:
+            min_entry, _ = lookup_minister(entry['Speaker'], minister_indexes or {})
+            if min_entry:
+                entry['Portfolio']   = min_entry['jawatan']
+                entry['Is_Minister'] = 'Yes'
 
     return transcript
 
@@ -412,7 +536,7 @@ def dataframe_to_xlsx(df: pd.DataFrame) -> bytes:
 st.markdown("<h1>Hansard <span>Extractor</span></h1>", unsafe_allow_html=True)
 st.markdown(
     "<p style='text-align:center;color:var(--text-mute);margin-bottom:1.5rem;'>"
-    "V4 — clean speech, roster-enriched constituencies</p>",
+    "V5 — minister roster, clean speech, enriched constituencies</p>",
     unsafe_allow_html=True,
 )
 
@@ -424,11 +548,26 @@ with st.sidebar:
     )
     roster_file = st.file_uploader("Upload MP roster (.xlsx)", type=["xlsx"], key="roster")
 
+    st.divider()
+
+    st.header("Minister Roster (optional)")
+    st.caption(
+        "Upload the cabinet minister list Excel to tag portfolios and minister status. "
+        "Expected columns: **NAMA MENTERI**, **JAWATAN**, **KAWASAN PARLIMEN**, **STATUS**."
+    )
+    minister_file = st.file_uploader("Upload minister roster (.xlsx)", type=["xlsx"], key="ministers")
+
 mp_indexes: dict = {}
 if roster_file:
     with st.spinner("Building MP lookup…"):
         mp_indexes = build_mp_lookup(roster_file.read())
-    st.sidebar.success(f"Roster loaded — {len(mp_indexes['lookup'])} MPs indexed.")
+    st.sidebar.success(f"MP roster loaded — {len(mp_indexes['lookup'])} MPs indexed.")
+
+minister_indexes: dict = {}
+if minister_file:
+    with st.spinner("Building minister lookup…"):
+        minister_indexes = build_minister_lookup(minister_file.read())
+    st.sidebar.success(f"Minister roster loaded — {len(minister_indexes['lookup'])} ministers indexed.")
 
 uploaded_files = st.file_uploader(
     "Drag & Drop up to 5 Hansard PDFs",
@@ -437,7 +576,7 @@ uploaded_files = st.file_uploader(
 )
 
 DISPLAY_COLS = [
-    "Speaker", "Normalized_Speaker", "Role",
+    "Speaker", "Normalized_Speaker", "Role", "Portfolio", "Is_Minister",
     "Constituency", "Roster_Match",
     "Speech", "Page", "Document_Name",
 ]
@@ -483,7 +622,7 @@ if uploaded_files:
                 for fi in file_infos:
                     try:
                         data = process_hansard_pdf(
-                            fi["bytes"], 1, fi["pages"], mp_indexes
+                            fi["bytes"], 1, fi["pages"], mp_indexes, minister_indexes
                         )
                         for item in data:
                             item["Document_Name"] = fi["name"]
@@ -513,14 +652,16 @@ if uploaded_files:
                         )
 
                     # ── Summary metrics (combined) ────────────────────────────
-                    c1, c2, c3, c4, c5 = st.columns(5)
+                    c1, c2, c3, c4, c5, c6 = st.columns(6)
                     c1.metric("Total segments",    len(combined_df))
                     c2.metric("Unique speakers",   combined_df["Speaker"].nunique())
-                    c3.metric("With constituency",
+                    c3.metric("Ministers tagged",
+                               int((combined_df["Is_Minister"] == "Yes").sum()))
+                    c4.metric("With constituency",
                                int((combined_df["Constituency"] != "").sum()))
-                    c4.metric("With role tag",
+                    c5.metric("With role tag",
                                int((combined_df["Role"] != "").sum()))
-                    c5.metric("Roster-matched",
+                    c6.metric("Roster-matched",
                                int((combined_df["Roster_Match"] != "—").sum()))
 
                     st.success(
