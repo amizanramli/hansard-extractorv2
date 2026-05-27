@@ -431,114 +431,146 @@ if roster_file:
     st.sidebar.success(f"Roster loaded — {len(mp_indexes['lookup'])} MPs indexed.")
 
 uploaded_files = st.file_uploader(
-    "Drag & Drop up to 3 Hansard PDFs",
+    "Drag & Drop up to 5 Hansard PDFs",
     type=["pdf"],
     accept_multiple_files=True,
 )
 
+DISPLAY_COLS = [
+    "Speaker", "Normalized_Speaker", "Role",
+    "Constituency", "Roster_Match",
+    "Speech", "Page", "Document_Name",
+]
+
 if uploaded_files:
-    if len(uploaded_files) > 3:
-        st.error("Maximum 3 Hansard PDFs allowed.")
+    if len(uploaded_files) > 5:
+        st.error("Maximum 5 Hansard PDFs allowed.")
     else:
-        st.subheader("Configure Page Ranges")
-        cols        = st.columns(len(uploaded_files))
-        page_ranges = []
+        # ── Page count info panel ────────────────────────────────────────────
+        st.subheader("Documents")
+        st.caption("All pages will be processed. Page counts are shown for reference.")
 
-        for idx, file in enumerate(uploaded_files):
-            with cols[idx]:
-                st.write(f"**{file.name}**")
-                rng = st.text_input(
-                    "Page Range (e.g. 10-105)",
-                    key=f"range_{idx}",
-                    placeholder="10-105",
+        # Read page counts without re-reading bytes later
+        file_infos = []
+        for file in uploaded_files:
+            raw = file.read()
+            with fitz.open(stream=raw, filetype="pdf") as doc:
+                n_pages = len(doc)
+            file_infos.append({
+                "file"    : file,
+                "bytes"   : raw,
+                "name"    : file.name,
+                "stem"    : file.name.rsplit(".", 1)[0],   # filename without .pdf
+                "pages"   : n_pages,
+            })
+
+        # Show a compact info card per file (up to 5 cols)
+        info_cols = st.columns(len(file_infos))
+        for col, fi in zip(info_cols, file_infos):
+            with col:
+                st.metric(
+                    label=fi["name"] if len(fi["name"]) <= 20 else fi["name"][:18] + "…",
+                    value=f"{fi['pages']} pages",
                 )
-                page_ranges.append(rng)
 
-        if st.button("🚀 Process Documents", width="stretch"):
+        # ── Process ──────────────────────────────────────────────────────────
+        if st.button("🚀 Process All Documents", width="stretch"):
             with st.spinner("Extracting text, cleaning speech, detecting speakers…"):
-                combined: list = []
+                # per-file dataframes so we can export individually
+                per_file_dfs: dict[str, pd.DataFrame] = {}
                 has_error = False
 
-                for idx, file in enumerate(uploaded_files):
+                for fi in file_infos:
                     try:
-                        s, e = page_ranges[idx].split("-")
-                        start_p, end_p = int(s.strip()), int(e.strip())
-                    except Exception:
-                        st.error(f"Invalid page range for {file.name}. Use 'start-end'.")
-                        has_error = True
-                        break
-
-                    try:
-                        data = process_hansard_pdf(file.read(), start_p, end_p, mp_indexes)
+                        data = process_hansard_pdf(
+                            fi["bytes"], 1, fi["pages"], mp_indexes
+                        )
                         for item in data:
-                            item['Document_Name'] = file.name
-                        combined.extend(data)
+                            item["Document_Name"] = fi["name"]
+                        per_file_dfs[fi["stem"]] = pd.DataFrame(data)
                     except Exception as ex:
-                        st.error(f"Failed processing {file.name}: {ex}")
+                        st.error(f"Failed processing {fi['name']}: {ex}")
                         has_error = True
                         break
 
                 if not has_error:
-                    if not combined:
+                    combined_df = pd.concat(per_file_dfs.values(), ignore_index=True)
+
+                    if combined_df.empty:
                         st.warning(
-                            "No speaker segments found. "
-                            "Check your page range — the table of contents and "
-                            "cover pages usually don't contain speech."
+                            "No speaker segments found across any of the uploaded PDFs."
                         )
                         st.stop()
 
-                    combined = normalize_speakers(combined)
-                    df = pd.DataFrame(combined)
+                    # Normalize names across the combined set
+                    combined_df = pd.DataFrame(
+                        normalize_speakers(combined_df.to_dict("records"))
+                    )
+                    # Also normalize per-file DFs
+                    for stem, df_file in per_file_dfs.items():
+                        per_file_dfs[stem] = pd.DataFrame(
+                            normalize_speakers(df_file.to_dict("records"))
+                        )
 
+                    # ── Summary metrics (combined) ────────────────────────────
                     c1, c2, c3, c4, c5 = st.columns(5)
-                    c1.metric("Segments",         len(df))
-                    c2.metric("Unique speakers",  df["Speaker"].nunique())
+                    c1.metric("Total segments",    len(combined_df))
+                    c2.metric("Unique speakers",   combined_df["Speaker"].nunique())
                     c3.metric("With constituency",
-                              int((df["Constituency"] != "").sum()))
+                               int((combined_df["Constituency"] != "").sum()))
                     c4.metric("With role tag",
-                              int((df["Role"] != "").sum()))
+                               int((combined_df["Role"] != "").sum()))
                     c5.metric("Roster-matched",
-                              int((df["Roster_Match"] != "—").sum()))
+                               int((combined_df["Roster_Match"] != "—").sum()))
 
                     st.success(
-                        f"Processing complete — {len(df)} speech segments extracted."
+                        f"Processing complete — {len(combined_df)} speech segments "
+                        f"across {len(per_file_dfs)} document(s)."
                     )
 
+                    # ── Filter ────────────────────────────────────────────────
                     with st.expander("🔎 Filter results"):
-                        speakers = sorted(df["Speaker"].unique().tolist())
+                        speakers = sorted(combined_df["Speaker"].unique().tolist())
                         sel_speakers = st.multiselect("Filter by speaker", speakers)
-                        if sel_speakers:
-                            df = df[df["Speaker"].isin(sel_speakers)]
+                        view_df = (
+                            combined_df[combined_df["Speaker"].isin(sel_speakers)]
+                            if sel_speakers else combined_df
+                        )
 
+                    # ── Preview (combined, filtered) ──────────────────────────
                     st.subheader("Data Preview")
-                    display_cols = [
-                        "Speaker", "Normalized_Speaker", "Role",
-                        "Constituency", "Roster_Match",
-                        "Speech", "Page", "Document_Name",
-                    ]
-                    st.dataframe(df[display_cols], width="stretch", height=420)
+                    st.dataframe(
+                        view_df[DISPLAY_COLS], width="stretch", height=420
+                    )
 
-                    st.subheader("Export Options")
-                    col_e1, col_e2 = st.columns(2)
+                    # ── Export ────────────────────────────────────────────────
+                    st.subheader("Export")
 
-                    with col_e1:
-                        st.download_button(
-                            "📥 Download Excel (XLSX)",
-                            data=dataframe_to_xlsx(df[display_cols]),
-                            file_name="hansard_export.xlsx",
-                            mime=(
-                                "application/vnd.openxmlformats-officedocument"
-                                ".spreadsheetml.sheet"
-                            ),
-                            width="stretch",
-                        )
-                    with col_e2:
-                        st.download_button(
-                            "📥 Download JSON",
-                            data=df[display_cols].to_json(
-                                orient="records", indent=4, force_ascii=False
-                            ),
-                            file_name="hansard_export.json",
-                            mime="application/json",
-                            width="stretch",
-                        )
+                    # Combined JSON (all files together)
+                    st.download_button(
+                        "📥 Download combined JSON (all files)",
+                        data=combined_df[DISPLAY_COLS].to_json(
+                            orient="records", indent=4, force_ascii=False
+                        ),
+                        file_name="hansard_combined.json",
+                        mime="application/json",
+                        width="stretch",
+                    )
+
+                    st.markdown("**Individual XLSX — one per PDF:**")
+
+                    # Up to 5 individual download buttons, named after the PDF
+                    xlsx_cols = st.columns(len(per_file_dfs))
+                    for col, (stem, df_file) in zip(xlsx_cols, per_file_dfs.items()):
+                        with col:
+                            xlsx_name = f"{stem}.xlsx"
+                            st.download_button(
+                                f"📥 {stem[:18]}…" if len(stem) > 18 else f"📥 {stem}",
+                                data=dataframe_to_xlsx(df_file[DISPLAY_COLS]),
+                                file_name=xlsx_name,
+                                mime=(
+                                    "application/vnd.openxmlformats-officedocument"
+                                    ".spreadsheetml.sheet"
+                                ),
+                                key=f"dl_{stem}",
+                            )
